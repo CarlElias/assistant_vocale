@@ -1,88 +1,132 @@
-import openai
+"""Appels aux services externes : Watson Speech-to-Text, OpenAI et Watson Text-to-Speech.
+
+Toute la configuration passe par des variables d'environnement (voir .env.example) :
+aucune clé ni URL de service n'est écrite en dur dans le code.
+"""
+import logging
+import os
+
 import requests
+from openai import OpenAI, OpenAIError
 
-openai.api_key = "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"
+log = logging.getLogger(__name__)
+
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+STT_URL = os.getenv("STT_URL", "http://localhost:1080").rstrip("/")
+STT_MODEL = os.getenv("STT_MODEL", "fr-FR_Multimedia")
+STT_APIKEY = os.getenv("STT_APIKEY", "")
+TTS_URL = os.getenv("TTS_URL", "http://localhost:1081").rstrip("/")
+TTS_VOICE = os.getenv("TTS_VOICE", "fr-FR_ReneeV3Voice")
+TTS_APIKEY = os.getenv("TTS_APIKEY", "")
+REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "60"))
+
+SYSTEM_PROMPT = (
+    "Tu es un assistant personnel vocal, chaleureux et efficace. "
+    "Tu peux répondre aux questions, traduire des phrases, résumer des textes "
+    "et donner des recommandations. Tes réponses seront lues à voix haute : "
+    "sois clair et concis (quelques phrases), sans tableaux, listes à puces ni "
+    "mise en forme Markdown. Réponds dans la langue de l'utilisateur."
+)
+
+# Nombre maximal de messages précédents envoyés à OpenAI comme contexte.
+MAX_HISTORY = 10
 
 
-def speech_to_text(audio_binary):
-    base_url = "https://sn-watson-stt.labs.skills.network"
-    api_url = base_url+'/speech-to-text/api/v1/recognize'
-    # parametre du language de la requet HTTP
-    params = {
-        'model': 'fr-FR_Multimedia',
-    }
-    # body de notre requete HTTP
-    body = audio_binary
-    # Send a HTTP Post request
-    response = requests.post(api_url, params=params, data=audio_binary).json()
-    # insertion de la reponse dans la variable text
-    """
-    Struture de la reponse 
-    {
-    "response": {
-        "results": {
-        "alternatives": {
-            "transcript": "Recognised text from your speech"
-        }
-        }
-    }
-    }
-    """
-    text = 'null'
-    while bool(response.get('results')):
-        print('speech to text response:', response)
-        text = response.get('results').pop().get('alternatives').pop().get('transcript')
-        print('recognised text: ', text)
-        return text    
+class ServiceError(Exception):
+    """Erreur d'un service externe, avec un message lisible par l'utilisateur."""
+
+
+def _auth(apikey):
+    # Les instances IBM Cloud s'authentifient avec ("apikey", <clé>) ;
+    # les conteneurs auto-hébergés de models/ n'ont pas besoin d'authentification.
+    return ("apikey", apikey) if apikey else None
+
+
+def speech_to_text(audio_binary, content_type="audio/webm"):
+    """Transcrit un enregistrement audio en texte avec Watson Speech-to-Text."""
+    if not audio_binary:
+        raise ServiceError("Aucun audio reçu.")
+    try:
+        response = requests.post(
+            f"{STT_URL}/speech-to-text/api/v1/recognize",
+            params={"model": STT_MODEL},
+            headers={"Content-Type": content_type},
+            data=audio_binary,
+            auth=_auth(STT_APIKEY),
+            timeout=REQUEST_TIMEOUT,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except requests.RequestException as exc:
+        log.error("Watson STT indisponible : %s", exc)
+        raise ServiceError("Le service de reconnaissance vocale est indisponible.") from exc
+
+    # Réponse : {"results": [{"alternatives": [{"transcript": "..."}]}, ...]}
+    transcripts = [
+        result["alternatives"][0]["transcript"].strip()
+        for result in payload.get("results", [])
+        if result.get("alternatives")
+    ]
+    return " ".join(t for t in transcripts if t)
+
+
+def openai_process_message(user_message, history=None):
+    """Envoie le message (et l'historique récent) à OpenAI et renvoie la réponse."""
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise ServiceError("La variable OPENAI_API_KEY n'est pas configurée sur le serveur.")
+
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    for item in (history or [])[-MAX_HISTORY:]:
+        if item.get("role") in ("user", "assistant") and isinstance(item.get("content"), str):
+            messages.append({"role": item["role"], "content": item["content"]})
+    messages.append({"role": "user", "content": user_message})
+
+    try:
+        client = OpenAI(api_key=api_key, timeout=REQUEST_TIMEOUT)
+        completion = client.chat.completions.create(
+            model=OPENAI_MODEL,
+            messages=messages,
+            max_tokens=600,
+        )
+    except OpenAIError as exc:
+        log.error("Erreur OpenAI : %s", exc)
+        raise ServiceError("Le service OpenAI n'a pas pu répondre.") from exc
+
+    return (completion.choices[0].message.content or "").strip()
 
 
 def text_to_speech(text, voice=""):
-    # Watson Text to Speech HTTP Api url
-    base_url = '...'
-    api_url = base_url + '/text-to-speech/api/v1/synthesize?output=output_text.wav'
-    # ajout du parametre de la voix dans l'url si l'user a choisi une voix de preference 
-    if voice != "" and voice != "default":
-        api_url += "&voice=" + voice
-    # en-tête de requette http
-    headers = {
-        'Accept': 'audio/wav',
-        'Content-Type': 'application/json',
-    }
-    # Set the body of our HTTP request
-    json_data = {
-        'text': text,
-    }
-    # envoi du POST HTTP requette au service Watson Text to Speech
-    """
-    structure de la reponse 
-        {
-      "response": {
-            content: The Audio data for the processed text to speech
-        }
-      }
-    }
-    """
-    response = requests.post(api_url, headers=headers, json=json_data)
-    print('text to speech response:', response)
+    """Convertit un texte en audio WAV avec Watson Text-to-Speech."""
+    if not voice or voice == "default":
+        voice = TTS_VOICE
+    try:
+        response = requests.post(
+            f"{TTS_URL}/text-to-speech/api/v1/synthesize",
+            params={"voice": voice},
+            headers={"Accept": "audio/wav", "Content-Type": "application/json"},
+            json={"text": text},
+            auth=_auth(TTS_APIKEY),
+            timeout=REQUEST_TIMEOUT,
+        )
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        log.error("Watson TTS indisponible : %s", exc)
+        raise ServiceError("Le service de synthèse vocale est indisponible.") from exc
     return response.content
 
 
-def openai_process_message(user_message):
-    # message "prompt" pour OpenAI Api
-    prompt = "\"Agit comme un assistant personnel. tu peux repondre aux questions, traduire des phrases, faire un resume, et donner des recommandations : " + user_message + "\""
-    # Appel de l'OpenAI Api pour traitement du prompt
-    openai_response = openai.Completion.create(model="text-davinci-003", prompt=prompt,max_tokens=4000)
-    print("openai response:", openai_response)
-    # pour obtenir le texte de la réponse correspondant a notre prompt
-    """
-    structure de la reponse 
-        {
-      "choices": [
-          {"text": "The model's answer to our prompt"},
-          ...,
-          ...
-        ]
+def check_services():
+    """Indique quels services sont joignables / configurés (pour l'interface)."""
+
+    def reachable(url, apikey):
+        try:
+            return requests.get(url, auth=_auth(apikey), timeout=2).ok
+        except requests.RequestException:
+            return False
+
+    return {
+        "openai": bool(os.getenv("OPENAI_API_KEY")),
+        "stt": reachable(f"{STT_URL}/speech-to-text/api/v1/models", STT_APIKEY),
+        "tts": reachable(f"{TTS_URL}/text-to-speech/api/v1/voices", TTS_APIKEY),
     }
-    """
-    response_text = openai_response.choices[0].text
-    return response_text

@@ -1,4 +1,5 @@
-Flask
-Flask_Cors
-openai
-requests
+Flask>=3.0,<4
+Flask-Cors>=4.0,<7
+openai>=1.40,<3
+requests>=2.31,<3
+python-dotenv>=1.0,<2

@@ -1,70 +1,119 @@
 import base64
-import json
-from flask import Flask, render_template, request
-from worker import speech_to_text, text_to_speech, openai_process_message
-from flask_cors import CORS
+import logging
 import os
 
+from dotenv import load_dotenv
+
+# Charge le fichier .env AVANT d'importer worker, qui lit sa configuration à l'import.
+load_dotenv()
+
+from flask import Flask, jsonify, render_template, request  # noqa: E402
+from flask_cors import CORS  # noqa: E402
+
+import worker  # noqa: E402
+from worker import ServiceError  # noqa: E402
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s : %(message)s")
+log = logging.getLogger("assistant")
+
+# Voix proposées dans l'interface : (identifiant Watson, libellé).
+# Elles correspondent aux voix embarquées dans models/tts.
+VOICES = [
+    ("fr-FR_ReneeV3Voice", "Renée — Français (France)"),
+    ("fr-FR_NicolasV3Voice", "Nicolas — Français (France)"),
+    ("fr-CA_LouiseV3Voice", "Louise — Français (Canada)"),
+    ("en-US_MichaelV3Voice", "Michael — Anglais (US)"),
+    ("en-US_HenryV3Voice", "Henry — Anglais (US)"),
+    ("en-US_LisaV3Voice", "Lisa — Anglais (US)"),
+    ("en-US_KevinV3Voice", "Kevin — Anglais (US)"),
+    ("en-US_EmilyV3Voice", "Emily — Anglais (US)"),
+    ("en-US_AllisonV3Voice", "Allison — Anglais (US)"),
+    ("en-US_OliviaV3Voice", "Olivia — Anglais (US)"),
+    ("en-GB_KateV3Voice", "Kate — Anglais (UK)"),
+    ("en-GB_JamesV3Voice", "James — Anglais (UK)"),
+    ("en-GB_CharlotteV3Voice", "Charlotte — Anglais (UK)"),
+    ("it-IT_FrancescaV3Voice", "Francesca — Italien"),
+]
+VOICE_IDS = {voice_id for voice_id, _ in VOICES}
+
+MAX_MESSAGE_LENGTH = 2000
+
 app = Flask(__name__)
-cors = CORS(app, resources={r"/*": {"origins": "*"}})
-"""
-cors = CORS(app, resources={r"/*": {"origins": "*"}}) initialise l'extension CORS pour l'application Flask. 
-Cela permet de définir les paramètres de partage des ressources entre différents domaines. Dans ce cas, la configuration indique que toutes les ressources (/*) peuvent être partagées depuis n'importe quelle origine (*), ce qui signifie que les requêtes CORS sont autorisées de n'importe quel domaine.
-"""
+app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 Mo max par requête (audio)
+# Autorise les appels à l'API depuis une autre origine (ex. un frontend servi ailleurs).
+CORS(app, resources={r"/*": {"origins": "*"}})
 
 
-@app.route('/', methods=['GET'])
+def error(message, status):
+    return jsonify({"error": message}), status
+
+
+@app.errorhandler(ServiceError)
+def handle_service_error(exc):
+    return error(str(exc), 502)
+
+
+@app.errorhandler(413)
+def handle_too_large(_exc):
+    return error("Enregistrement trop volumineux (10 Mo maximum).", 413)
+
+
+@app.route("/", methods=["GET"])
 def index():
-    return render_template('index.html')
+    return render_template("index.html", voices=VOICES, default_voice=worker.TTS_VOICE)
 
 
-@app.route('/speech-to-text', methods=['POST'])
+@app.route("/health", methods=["GET"])
+def health():
+    return jsonify(worker.check_services())
+
+
+@app.route("/speech-to-text", methods=["POST"])
 def speech_to_text_route():
-    print("processing speech to text")
-    audio_binary = request.data # recupere l'user audio de la requette 
-    text = speech_to_text(audio_binary) # appel de la fonction speech_to_text pour transcrire l'audio
-    # Retour de la reponse à l'user au JSON format
-    response = app.response_class(
-        response=json.dumps({'text': text}),
-        status=200,
-        mimetype='application/json'
-    )
-    print(response)
-    print(response.data)
-    return response
+    audio_binary = request.get_data()
+    if not audio_binary:
+        return error("Aucun audio reçu.", 400)
+    # Le navigateur envoie le type réel de l'enregistrement (webm/opus, ogg…) :
+    # Watson en a besoin pour décoder l'audio.
+    content_type = request.content_type or "audio/webm"
+    text = worker.speech_to_text(audio_binary, content_type)
+    log.info("Texte reconnu : %r", text)
+    return jsonify({"text": text})
 
 
-@app.route('/process-message', methods=['POST'])
+@app.route("/process-message", methods=["POST"])
 def process_message_route():
-    user_message = request.json['userMessage'] # recupere le message de l'utilisateur de la requette
-    print('user_message', user_message)
-    voice = request.json['voice'] # recupere la voix selctionné de l'utilisateur à partir de la requête
-    print('voice', voice)
-    # appel de la fonction openai_process_message pour traiter le message de l'user et recuperer la reponse retour
-    openai_response_text = openai_process_message(user_message)
-    # suppression des espaces vides
-    openai_response_text = os.linesep.join([s for s in openai_response_text.splitlines() if s])
-    # appel de la fonction text_to_speech pour convertir l' OpenAI Api reponse en audio
-    openai_response_speech = text_to_speech(openai_response_text, voice)
-    
-    # convertir l'openai_response_speech en une chaîne de caractères Base64 afin de pouvoir l'envoyer dans la réponse JSON
-    openai_response_speech = base64.b64encode(openai_response_speech).decode('utf-8')
-    """
-    Comme openai_response_speech est un type de données audio, 
-    nous ne pouvons pas l'envoyer directement dans un JSON car il ne peut stocker que des données textuelles.
-    Par conséquent, nous utiliserons quelque chose appelé « encodage base64 ». 
-    En termes simples, nous pouvons convertir n'importe quel type de données binaires en une représentation textuelle en encodant les données au format base64. 
-    Ainsi, nous utiliserons simplement base64.b64encode(openai_response_speech).decode('utf-8') et stockerons le résultat dans openai_response_speech.
-    """
-    
-    # Envoie de la réponse JSON à l'user contenant la réponse du message à la fois sous forme de texte et d'audio
-    response = app.response_class(
-        response=json.dumps({"openaiResponseText": openai_response_text, "openaiResponseSpeech": openai_response_speech}),
-        status=200,
-        mimetype='application/json'
-    )
-    print(response)
-    return response
+    data = request.get_json(silent=True) or {}
+    user_message = str(data.get("userMessage", "")).strip()
+    voice = data.get("voice") or ""
+    history = data.get("history") if isinstance(data.get("history"), list) else []
 
-if __name__ == '__main__':
-    app.run()
+    if not user_message:
+        return error("Le message est vide.", 400)
+    if len(user_message) > MAX_MESSAGE_LENGTH:
+        return error(f"Le message dépasse {MAX_MESSAGE_LENGTH} caractères.", 400)
+    if voice and voice != "default" and voice not in VOICE_IDS:
+        return error("Voix inconnue.", 400)
+
+    log.info("Message utilisateur : %r (voix : %s)", user_message, voice or "défaut")
+    response_text = worker.openai_process_message(user_message, history)
+    # Supprime les lignes vides pour une lecture vocale plus fluide.
+    response_text = "\n".join(line for line in response_text.splitlines() if line.strip())
+
+    # La synthèse vocale est facultative : si Watson TTS est indisponible on renvoie
+    # quand même le texte, et le navigateur utilise sa propre synthèse vocale.
+    response_speech = None
+    try:
+        audio = worker.text_to_speech(response_text, voice)
+        # L'audio est binaire : on l'encode en base64 pour le transporter dans du JSON.
+        response_speech = base64.b64encode(audio).decode("utf-8")
+    except ServiceError as exc:
+        log.warning("Réponse envoyée sans audio : %s", exc)
+
+    return jsonify({"openaiResponseText": response_text, "openaiResponseSpeech": response_speech})
+
+
+if __name__ == "__main__":
+    port = int(os.getenv("PORT", "8000"))
+    debug = os.getenv("FLASK_DEBUG", "0") == "1"
+    app.run(host="0.0.0.0", port=port, debug=debug)

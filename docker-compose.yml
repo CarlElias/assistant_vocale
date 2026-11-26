@@ -1,0 +1,29 @@
+# Lance l'application et les deux services IBM Watson auto-hébergés.
+# Prérequis : être connecté au registre IBM (voir models/README.md)
+# et avoir un fichier .env contenant au moins OPENAI_API_KEY.
+services:
+  app:
+    build: .
+    env_file: .env
+    environment:
+      STT_URL: http://stt:1080
+      TTS_URL: http://tts:1080
+    ports:
+      - "8000:8000"
+    depends_on:
+      - stt
+      - tts
+
+  stt:
+    build: ./models/stt
+    environment:
+      ACCEPT_LICENSE: "true"
+    ports:
+      - "1080:1080"
+
+  tts:
+    build: ./models/tts
+    environment:
+      ACCEPT_LICENSE: "true"
+    ports:
+      - "1081:1080"

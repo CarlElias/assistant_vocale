@@ -1,245 +1,417 @@
-let lightMode = true;
-let recorder = null;
-let recording = false;
-let voiceOption = "default";
-const responses = [];
-const botRepeatButtonIDToIndexMap = {};
-const userRepeatButtonIDToRecordingMap = {};
-const baseUrl = window.location.origin;
+"use strict";
 
-async function showBotLoadingAnimation() {
-  await sleep(500);
-  $(".loading-animation")[1].style.display = "inline-block";
-}
+// ---------- Éléments de la page ----------
+const $ = (sel) => document.querySelector(sel);
+const chatWindow = $("#chat-window");
+const messageList = $("#message-list");
+const welcome = $("#welcome");
+const form = $("#composer");
+const input = $("#message-input");
+const actionBtn = $("#send-button");
+const voiceSelect = $("#voice-options");
+const recordingBar = $("#recording-bar");
+const recTime = $("#rec-time");
+const meterBars = [...document.querySelectorAll("#meter i")];
+const toastEl = $("#toast");
+const botTemplate = $("#bot-message-template");
 
-function hideBotLoadingAnimation() {
-  $(".loading-animation")[1].style.display = "none";
-}
+const MAX_RECORDING_SECONDS = 60;
+const MAX_HISTORY = 10;
 
-async function showUserLoadingAnimation() {
-  await sleep(100);
-  $(".loading-animation")[0].style.display = "flex";
-}
-
-function hideUserLoadingAnimation() {
-  $(".loading-animation")[0].style.display = "none";
-}
-
-const getSpeechToText = async (userRecording) => {
-  let response = await fetch(baseUrl + "/speech-to-text", {
-    method: "POST",
-    body: userRecording.audioBlob,
-  });
-  console.log(response);
-  response = await response.json();
-  console.log(response);
-  return response.text;
+// ---------- État ----------
+const state = {
+  busy: false, // une requête est en cours
+  recorder: null, // { mediaRecorder, stream, audioCtx, timer, raf, cancelled }
+  history: [], // [{ role: "user" | "assistant", content }]
+  audio: null, // { el: HTMLAudioElement | null, button }
 };
 
-const processUserMessage = async (userMessage) => {
-  let response = await fetch(baseUrl + "/process-message", {
-    method: "POST",
-    headers: { Accept: "application/json", "Content-Type": "application/json" },
-    body: JSON.stringify({ userMessage: userMessage, voice: voiceOption }),
-  });
-  response = await response.json();
-  console.log(response);
-  return response;
+// ---------- Utilitaires ----------
+const storage = {
+  get(key) {
+    try {
+      return localStorage.getItem(key);
+    } catch (e) {
+      return null;
+    }
+  },
+  set(key, value) {
+    try {
+      localStorage.setItem(key, value);
+    } catch (e) {
+      /* stockage indisponible : on ignore */
+    }
+  },
 };
 
-const cleanTextInput = (value) => {
-  return value
-    .trim() // remove starting and ending spaces
-    .replace(/[\n\t]/g, "") // remove newlines and tabs
-    .replace(/<[^>]*>/g, "") // remove HTML tags
-    .replace(/[<>&;]/g, ""); // sanitize inputs
-};
+let toastTimer;
+function showToast(message) {
+  toastEl.textContent = message;
+  toastEl.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (toastEl.hidden = true), 5000);
+}
 
-const recordAudio = () => {
-  return new Promise(async (resolve) => {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const mediaRecorder = new MediaRecorder(stream);
-    const audioChunks = [];
+function scrollToBottom() {
+  chatWindow.scrollTop = chatWindow.scrollHeight;
+}
 
-    mediaRecorder.addEventListener("dataavailable", (event) => {
-      audioChunks.push(event.data);
-    });
+function typingDots() {
+  const wrap = document.createElement("span");
+  wrap.className = "typing";
+  wrap.innerHTML = "<span></span><span></span><span></span>";
+  return wrap;
+}
 
-    const start = () => mediaRecorder.start();
-
-    const stop = () =>
-      new Promise((resolve) => {
-        mediaRecorder.addEventListener("stop", () => {
-          const audioBlob = new Blob(audioChunks, { type: "audio/mpeg" });
-          const audioUrl = URL.createObjectURL(audioBlob);
-          const audio = new Audio(audioUrl);
-          const play = () => audio.play();
-          resolve({ audioBlob, audioUrl, play });
-        });
-
-        mediaRecorder.stop();
-      });
-
-    resolve({ start, stop });
-  });
-};
-
-const sleep = (time) => new Promise((resolve) => setTimeout(resolve, time));
-
-const toggleRecording = async () => {
-  if (!recording) {
-    recorder = await recordAudio();
-    recording = true;
-    recorder.start();
-  } else {
-    const audio = await recorder.stop();
-    sleep(1000);
-    return audio;
+async function postJSON(url, options) {
+  const response = await fetch(url, options);
+  let data = {};
+  try {
+    data = await response.json();
+  } catch (e) {
+    /* réponse non JSON */
   }
-};
+  if (!response.ok) {
+    throw new Error(data.error || `Erreur du serveur (${response.status}).`);
+  }
+  return data;
+}
 
-const playResponseAudio = (function () {
-  const df = document.createDocumentFragment();
-  return function Sound(src) {
-    const snd = new Audio(src);
-    df.appendChild(snd); // keep in fragment until finished playing
-    snd.addEventListener("ended", function () {
-      df.removeChild(snd);
-    });
-    snd.play();
-    return snd;
+// ---------- Affichage des messages ----------
+function hideWelcome() {
+  welcome.hidden = true;
+}
+
+/** Ajoute un message utilisateur. Si `pending`, affiche des points d'attente. */
+function addUserMessage(text, { pending = false } = {}) {
+  hideWelcome();
+  const line = document.createElement("div");
+  line.className = "message user";
+  const bubble = document.createElement("div");
+  bubble.className = "bubble";
+  if (pending) bubble.appendChild(typingDots());
+  else bubble.textContent = text;
+  line.appendChild(bubble);
+  messageList.appendChild(line);
+  scrollToBottom();
+  return line;
+}
+
+/** Ajoute une bulle de l'assistant, d'abord avec l'animation « en train d'écrire ». */
+function addBotMessage() {
+  hideWelcome();
+  const line = botTemplate.content.firstElementChild.cloneNode(true);
+  line.querySelector(".text").appendChild(typingDots());
+  line.querySelector(".replay").hidden = true;
+  messageList.appendChild(line);
+  scrollToBottom();
+  return line;
+}
+
+function makeReplayButton(onClick) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "replay";
+  btn.title = "Réécouter";
+  btn.setAttribute("aria-label", "Réécouter");
+  btn.innerHTML =
+    '<svg viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4V5zM15.5 8.5a5 5 0 0 1 0 7" /></svg>';
+  btn.addEventListener("click", onClick);
+  return btn;
+}
+
+// ---------- Lecture audio ----------
+function stopAudio() {
+  if (!state.audio) return;
+  if (state.audio.el) state.audio.el.pause();
+  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+  state.audio.button?.classList.remove("playing");
+  state.audio = null;
+}
+
+/** Joue un audio (URL ou data URI) ; à défaut, lit `fallbackText` avec la synthèse du navigateur. */
+function playAudio({ src, fallbackText, voice, button }) {
+  stopAudio();
+  const current = { el: null, button };
+  state.audio = current;
+  button?.classList.add("playing");
+  const done = () => {
+    button?.classList.remove("playing");
+    if (state.audio === current) state.audio = null;
   };
-})();
 
-const getRandomID = () => {
-  return Date.now().toString(36) + Math.random().toString(36).substr(2);
-};
-
-const scrollToBottom = () => {
-  // Scroll the chat window to the bottom
-  $("#chat-window").animate({
-    scrollTop: $("#chat-window")[0].scrollHeight,
-  });
-};
-const populateUserMessage = (userMessage, userRecording) => {
-  // Clear the input field
-  $("#message-input").val("");
-
-  // Append the user's message to the message list
-
-  if (userRecording) {
-    const userRepeatButtonID = getRandomID();
-    userRepeatButtonIDToRecordingMap[userRepeatButtonID] = userRecording;
-    hideUserLoadingAnimation();
-    $("#message-list").append(
-      `<div class='message-line my-text'><div class='message-box my-text${
-        !lightMode ? " dark" : ""
-      }'><div class='me'>${userMessage}</div></div>
-            <button id='${userRepeatButtonID}' class='btn volume repeat-button' onclick='userRepeatButtonIDToRecordingMap[this.id].play()'><i class='fa fa-volume-up'></i></button>
-            </div>`
-    );
-  } else {
-    $("#message-list").append(
-      `<div class='message-line my-text'><div class='message-box my-text${
-        !lightMode ? " dark" : ""
-      }'><div class='me'>${userMessage}</div></div></div>`
-    );
+  if (src) {
+    const el = new Audio(src);
+    current.el = el;
+    el.addEventListener("ended", done);
+    el.addEventListener("error", done);
+    el.play().catch(done); // lecture bloquée par le navigateur : on n'insiste pas
+    return;
   }
 
-  scrollToBottom();
-};
+  if (fallbackText && "speechSynthesis" in window) {
+    const utterance = new SpeechSynthesisUtterance(fallbackText);
+    utterance.lang = (voice || "fr-FR").slice(0, 5);
+    utterance.onend = done;
+    utterance.onerror = done;
+    window.speechSynthesis.speak(utterance);
+    return;
+  }
+  done();
+}
 
-const populateBotResponse = async (userMessage) => {
-  await showBotLoadingAnimation();
-  const response = await processUserMessage(userMessage);
-  responses.push(response);
+// ---------- Conversation ----------
+async function askAssistant(userText) {
+  const line = addBotMessage();
+  const textEl = line.querySelector(".text");
+  const replay = line.querySelector(".replay");
+  const voice = voiceSelect.value;
 
-  const repeatButtonID = getRandomID();
-  botRepeatButtonIDToIndexMap[repeatButtonID] = responses.length - 1;
-  hideBotLoadingAnimation();
-  // Append the random message to the message list
-  $("#message-list").append(
-    `<div class='message-line'><div class='message-box${
-      !lightMode ? " dark" : ""
-    }'>${
-      response.openaiResponseText
-    }</div><button id='${repeatButtonID}' class='btn volume repeat-button' onclick='playResponseAudio("data:audio/wav;base64," + responses[botRepeatButtonIDToIndexMap[this.id]].openaiResponseSpeech);console.log(this.id)'><i class='fa fa-volume-up'></i></button></div>`
-  );
+  try {
+    const data = await postJSON("/process-message", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({
+        userMessage: userText,
+        voice,
+        history: state.history.slice(-MAX_HISTORY),
+      }),
+    });
 
-  playResponseAudio("data:audio/wav;base64," + response.openaiResponseSpeech);
+    const answer = data.openaiResponseText || "(réponse vide)";
+    textEl.textContent = answer;
+    state.history.push({ role: "user", content: userText }, { role: "assistant", content: answer });
 
-  scrollToBottom();
-};
+    const src = data.openaiResponseSpeech ? `data:audio/wav;base64,${data.openaiResponseSpeech}` : null;
+    const play = () => playAudio({ src, fallbackText: answer, voice, button: replay });
+    replay.hidden = false;
+    replay.addEventListener("click", play);
+    play();
+  } catch (err) {
+    line.classList.add("error");
+    textEl.textContent = err.message || "Une erreur est survenue.";
+  } finally {
+    scrollToBottom();
+  }
+}
 
-$(document).ready(function () {
-  // Listen for the "Enter" key being pressed in the input field
-  $("#message-input").keyup(function (event) {
-    let inputVal = cleanTextInput($("#message-input").val());
+async function sendText(text) {
+  const clean = text.trim();
+  if (!clean || state.busy) return;
+  input.value = "";
+  updateActionButton();
+  setBusy(true);
+  addUserMessage(clean);
+  await askAssistant(clean);
+  setBusy(false);
+}
 
-    if (event.keyCode === 13 && inputVal != "") {
-      const message = inputVal;
+function setBusy(busy) {
+  state.busy = busy;
+  actionBtn.disabled = busy;
+  document.querySelectorAll(".chip").forEach((c) => (c.disabled = busy));
+  if (!busy) input.focus();
+}
 
-      populateUserMessage(message, null);
-      populateBotResponse(message);
-    }
+function updateActionButton() {
+  actionBtn.classList.remove("send", "recording");
+  if (state.recorder) {
+    actionBtn.classList.add("recording");
+    actionBtn.setAttribute("aria-label", "Arrêter l'enregistrement");
+  } else if (input.value.trim()) {
+    actionBtn.classList.add("send");
+    actionBtn.setAttribute("aria-label", "Envoyer");
+  } else {
+    actionBtn.setAttribute("aria-label", "Parler");
+  }
+}
 
-    inputVal = $("#message-input").val();
+// ---------- Enregistrement vocal ----------
+function pickMimeType() {
+  // Formats acceptés par Watson Speech-to-Text, par ordre de préférence.
+  const candidates = ["audio/webm;codecs=opus", "audio/ogg;codecs=opus", "audio/webm", "audio/ogg"];
+  return candidates.find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || "";
+}
 
-    if (inputVal == "" || inputVal == null) {
-      $("#send-button")
-        .removeClass("send")
-        .addClass("microphone")
-        .html("<i class='fa fa-microphone'></i>");
-    } else {
-      $("#send-button")
-        .removeClass("microphone")
-        .addClass("send")
-        .html("<i class='fa fa-paper-plane'></i>");
-    }
+async function startRecording() {
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+    showToast("L'enregistrement audio n'est pas pris en charge par ce navigateur.");
+    return;
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    showToast("Accès au micro refusé. Autorisez le micro dans votre navigateur.");
+    return;
+  }
+
+  stopAudio();
+  const mimeType = pickMimeType();
+  const mediaRecorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+  const chunks = [];
+  const rec = { mediaRecorder, stream, cancelled: false };
+  state.recorder = rec;
+
+  mediaRecorder.addEventListener("dataavailable", (e) => e.data.size && chunks.push(e.data));
+  mediaRecorder.addEventListener("stop", () => {
+    const blob = new Blob(chunks, { type: mediaRecorder.mimeType || mimeType || "audio/webm" });
+    if (!rec.cancelled) transcribeAndSend(blob);
   });
+  mediaRecorder.start();
 
-  // When the user clicks the "Send" button
-  $("#send-button").click(async function () {
-    if ($("#send-button").hasClass("microphone") && !recording) {
-      toggleRecording();
-      $(".fa-microphone").css("color", "#f44336");
-      console.log("start recording");
-      recording = true;
-    } else if (recording) {
-      toggleRecording().then(async (userRecording) => {
-        console.log("stop recording");
-        await showUserLoadingAnimation();
-        const userMessage = await getSpeechToText(userRecording);
-        populateUserMessage(userMessage, userRecording);
-        populateBotResponse(userMessage);
+  // Chronomètre + arrêt automatique.
+  const started = Date.now();
+  recTime.textContent = "0:00";
+  rec.timer = setInterval(() => {
+    const s = Math.floor((Date.now() - started) / 1000);
+    recTime.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+    if (s >= MAX_RECORDING_SECONDS) stopRecording();
+  }, 250);
+
+  // Vu-mètre.
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    rec.audioCtx = new AudioCtx();
+    const analyser = rec.audioCtx.createAnalyser();
+    analyser.fftSize = 64;
+    rec.audioCtx.createMediaStreamSource(stream).connect(analyser);
+    const data = new Uint8Array(analyser.frequencyBinCount);
+    const draw = () => {
+      analyser.getByteFrequencyData(data);
+      meterBars.forEach((bar, i) => {
+        const v = data[i * 2 + 1] / 255;
+        bar.style.height = `${4 + v * 20}px`;
       });
-      $(".fa-microphone").css("color", "#125ee5");
-      recording = false;
-    } else {
-      // Get the message the user typed in
-      const message = cleanTextInput($("#message-input").val());
+      rec.raf = requestAnimationFrame(draw);
+    };
+    draw();
+  } catch (e) {
+    /* vu-mètre facultatif */
+  }
 
-      populateUserMessage(message, null);
-      populateBotResponse(message);
+  recordingBar.hidden = false;
+  input.disabled = true;
+  updateActionButton();
+}
 
-      $("#send-button")
-        .removeClass("send")
-        .addClass("microphone")
-        .html("<i class='fa fa-microphone'></i>");
+function stopRecording({ cancel = false } = {}) {
+  const rec = state.recorder;
+  if (!rec) return;
+  rec.cancelled = cancel;
+  clearInterval(rec.timer);
+  cancelAnimationFrame(rec.raf);
+  rec.audioCtx?.close();
+  if (rec.mediaRecorder.state !== "inactive") rec.mediaRecorder.stop();
+  rec.stream.getTracks().forEach((t) => t.stop());
+  state.recorder = null;
+  recordingBar.hidden = true;
+  input.disabled = false;
+  updateActionButton();
+}
+
+async function transcribeAndSend(blob) {
+  if (blob.size < 1000) {
+    showToast("Enregistrement trop court. Maintenez un peu plus longtemps.");
+    return;
+  }
+  setBusy(true);
+  const line = addUserMessage("", { pending: true });
+  const bubble = line.querySelector(".bubble");
+
+  try {
+    const data = await postJSON("/speech-to-text", {
+      method: "POST",
+      headers: { "Content-Type": blob.type },
+      body: blob,
+    });
+    const text = (data.text || "").trim();
+    if (!text) {
+      line.remove();
+      showToast("Je n'ai rien compris. Parlez plus près du micro et réessayez.");
+      return;
     }
-  });
+    bubble.textContent = text;
+    const recordingUrl = URL.createObjectURL(blob);
+    line.appendChild(makeReplayButton((e) => playAudio({ src: recordingUrl, button: e.currentTarget })));
+    await askAssistant(text);
+  } catch (err) {
+    line.remove();
+    showToast(err.message);
+  } finally {
+    setBusy(false);
+  }
+}
 
-  // handle the event of switching light-dark mode
-  $("#light-dark-mode-switch").change(function () {
-    $("body").toggleClass("dark-mode");
-    $(".message-box").toggleClass("dark");
-    $(".loading-dots").toggleClass("dark");
-    $(".dot").toggleClass("dark-dot");
-    lightMode = !lightMode;
-  });
+// ---------- État des services ----------
+async function refreshStatus() {
+  try {
+    const res = await fetch("/health");
+    const status = await res.json();
+    document.querySelectorAll("#status .pill").forEach((pill) => {
+      const ok = status[pill.dataset.service];
+      pill.classList.toggle("ok", ok);
+      pill.classList.toggle("ko", !ok);
+    });
+    const pill = (name) => (status[name] ? "disponible" : "indisponible");
+    $("#status").title = `OpenAI : ${status.openai ? "configuré" : "clé manquante"} · Reconnaissance vocale : ${pill(
+      "stt"
+    )} · Synthèse vocale : ${pill("tts")}${status.tts ? "" : " (la voix du navigateur sera utilisée)"}`;
+  } catch (e) {
+    /* indicateur facultatif */
+  }
+}
 
-  $("#voice-options").change(function () {
-    voiceOption = $(this).val();
-    console.log(voiceOption);
-  });
+// ---------- Thème ----------
+function currentTheme() {
+  return (
+    document.documentElement.dataset.theme ||
+    (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
+  );
+}
+
+// ---------- Événements ----------
+form.addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (state.recorder) return stopRecording();
+  if (input.value.trim()) return sendText(input.value);
+  if (!state.busy) startRecording();
 });
+
+input.addEventListener("input", updateActionButton);
+
+$("#cancel-recording").addEventListener("click", () => stopRecording({ cancel: true }));
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && state.recorder) stopRecording({ cancel: true });
+});
+
+document.querySelectorAll(".chip").forEach((chip) =>
+  chip.addEventListener("click", () => sendText(chip.textContent))
+);
+
+$("#theme-toggle").addEventListener("click", () => {
+  const next = currentTheme() === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  storage.set("theme", next);
+});
+
+$("#clear-button").addEventListener("click", () => {
+  if (state.busy) return;
+  stopRecording({ cancel: true });
+  stopAudio();
+  state.history = [];
+  messageList.innerHTML = "";
+  welcome.hidden = false;
+  input.focus();
+});
+
+const savedVoice = storage.get("voice");
+if (savedVoice && [...voiceSelect.options].some((o) => o.value === savedVoice)) {
+  voiceSelect.value = savedVoice;
+}
+voiceSelect.addEventListener("change", () => storage.set("voice", voiceSelect.value));
+
+updateActionButton();
+refreshStatus();
+input.focus();
