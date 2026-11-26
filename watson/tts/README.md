@@ -25,7 +25,7 @@ echo $IBM_ENTITLEMENT_KEY | docker login -u cp --password-stdin cp.icr.io
 
 ### Step 2: Ensure you're in the correct directory
 
-Make sure when building the STT model, you're terminal is correctly in the `stt` directory, so that you target the `Dockerfile` and context for the Dockerfile.
+Make sure when building the TTS model, your terminal is correctly in the `tts` directory, so that you target the `Dockerfile` and context for the Dockerfile.
 
 ### Step 3. Build the container image
 

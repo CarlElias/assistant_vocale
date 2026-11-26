@@ -7,9 +7,8 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import server  # noqa: E402
-import worker  # noqa: E402
-from worker import ServiceError  # noqa: E402
+from app import server, worker  # noqa: E402
+from app.worker import ServiceError  # noqa: E402
 
 
 @pytest.fixture
@@ -23,7 +22,7 @@ def test_index_lists_voices(client):
     assert res.status_code == 200
     html = res.get_data(as_text=True)
     assert "fr-FR_ReneeV3Voice" in html
-    assert "/static/script.js" in html
+    assert "/static/js/script.js" in html
 
 
 def test_speech_to_text_forwards_content_type(client, monkeypatch):

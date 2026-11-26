@@ -38,7 +38,7 @@ class ServiceError(Exception):
 
 def _auth(apikey):
     # Les instances IBM Cloud s'authentifient avec ("apikey", <clé>) ;
-    # les conteneurs auto-hébergés de models/ n'ont pas besoin d'authentification.
+    # les conteneurs auto-hébergés de watson/ n'ont pas besoin d'authentification.
     return ("apikey", apikey) if apikey else None
 
 

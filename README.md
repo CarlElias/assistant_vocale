@@ -23,8 +23,8 @@ Assistant vocal web : on lui parle (ou on lui écrit), il répond à voix haute.
 Navigateur (micro / clavier)
    │  1. audio enregistré         ┌──────────────────────────┐
    ├────── POST /speech-to-text ─▶│                          │──▶ Watson STT
-   │  2. texte reconnu            │      Flask (server.py)   │
-   │◀─────────────────────────────│      + worker.py         │
+   │  2. texte reconnu            │   Flask (app/server.py)  │
+   │◀─────────────────────────────│      + app/worker.py     │
    │  3. message + historique     │                          │──▶ OpenAI (GPT)
    ├────── POST /process-message ▶│                          │──▶ Watson TTS
    │  4. réponse texte + audio    └──────────────────────────┘
@@ -38,25 +38,32 @@ Navigateur (micro / clavier)
 
 ## Structure du projet
 
-| Chemin | Rôle |
-| --- | --- |
-| `server.py` | Application Flask : page d'accueil, routes API, validation, gestion d'erreurs |
-| `worker.py` | Appels aux services : Watson STT, OpenAI, Watson TTS, vérification d'état |
-| `templates/index.html` | Interface de chat |
-| `static/script.js` | Enregistrement micro, appels API, affichage des messages, lecture audio |
-| `static/style.css` | Styles de l'interface (thèmes clair et sombre) |
-| `tests/` | Tests de l'API (services externes simulés) |
-| `models/stt/` | Image Docker IBM Watson Speech-to-Text auto-hébergée (en-US, fr-FR) |
-| `models/tts/` | Image Docker IBM Watson Text-to-Speech auto-hébergée (14 voix) |
-| `Dockerfile` | Image de l'application Flask |
-| `docker-compose.yml` | Lance l'application et les deux services Watson ensemble |
-| `.env.example` | Modèle de configuration |
+```
+assistant_vocale/
+├── app/                      # Application Flask
+│   ├── server.py             # Routes HTTP, validation, gestion d'erreurs
+│   ├── worker.py             # Appels aux services : Watson STT, OpenAI, Watson TTS
+│   ├── templates/
+│   │   └── index.html        # Interface de chat
+│   └── static/
+│       ├── css/style.css     # Styles (thèmes clair et sombre)
+│       └── js/script.js      # Micro, appels API, messages, lecture audio
+├── watson/                   # Services IBM Watson auto-hébergés (Docker)
+│   ├── stt/                  # Speech-to-Text (en-US, fr-FR)
+│   └── tts/                  # Text-to-Speech (14 voix)
+├── tests/                    # Tests de l'API (services externes simulés)
+├── run.py                    # Point d'entrée : python run.py
+├── Dockerfile                # Image de l'application
+├── docker-compose.yml        # Application + Watson STT + Watson TTS
+├── requirements.txt
+└── .env.example              # Modèle de configuration
+```
 
 ## Prérequis
 
 - Python 3.10+
 - Une clé API OpenAI
-- Pour la voix : Docker et une [clé d'accès IBM Entitled Registry](https://myibm.ibm.com/products-services/containerlibrary) (images Watson auto-hébergées, voir [models/README.md](models/README.md)), **ou** une instance Watson Speech sur IBM Cloud
+- Pour la voix : Docker et une [clé d'accès IBM Entitled Registry](https://myibm.ibm.com/products-services/containerlibrary) (images Watson auto-hébergées, voir [watson/README.md](watson/README.md)), **ou** une instance Watson Speech sur IBM Cloud
 
 ## Configuration
 
@@ -97,10 +104,10 @@ Ouvrez <http://localhost:8000>. Le premier build des images Watson peut prendre 
 Lancez d'abord les services Watson (ou pointez `STT_URL` / `TTS_URL` vers IBM Cloud) :
 
 ```sh
-cd models/stt && docker build . -t stt-standalone
+cd watson/stt && docker build . -t stt-standalone
 docker run --rm -it --env ACCEPT_LICENSE=true --publish 1080:1080 stt-standalone
 
-cd models/tts && docker build . -t tts-standalone
+cd watson/tts && docker build . -t tts-standalone
 docker run --rm -it --env ACCEPT_LICENSE=true --publish 1081:1080 tts-standalone
 ```
 
@@ -110,7 +117,7 @@ Puis l'application :
 python -m venv .venv
 source .venv/bin/activate        # Windows : .venv\Scripts\activate
 pip install -r requirements.txt
-python server.py
+python run.py
 ```
 
 Ouvrez <http://localhost:8000>. Le micro ne fonctionne que sur `localhost` ou en HTTPS (exigence des navigateurs).

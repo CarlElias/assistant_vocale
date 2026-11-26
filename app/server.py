@@ -1,6 +1,5 @@
 import base64
 import logging
-import os
 
 from dotenv import load_dotenv
 
@@ -10,14 +9,14 @@ load_dotenv()
 from flask import Flask, jsonify, render_template, request  # noqa: E402
 from flask_cors import CORS  # noqa: E402
 
-import worker  # noqa: E402
-from worker import ServiceError  # noqa: E402
+from . import worker  # noqa: E402
+from .worker import ServiceError  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s : %(message)s")
 log = logging.getLogger("assistant")
 
 # Voix proposées dans l'interface : (identifiant Watson, libellé).
-# Elles correspondent aux voix embarquées dans models/tts.
+# Elles correspondent aux voix embarquées dans watson/tts.
 VOICES = [
     ("fr-FR_ReneeV3Voice", "Renée — Français (France)"),
     ("fr-FR_NicolasV3Voice", "Nicolas — Français (France)"),
@@ -111,9 +110,3 @@ def process_message_route():
         log.warning("Réponse envoyée sans audio : %s", exc)
 
     return jsonify({"openaiResponseText": response_text, "openaiResponseSpeech": response_speech})
-
-
-if __name__ == "__main__":
-    port = int(os.getenv("PORT", "8000"))
-    debug = os.getenv("FLASK_DEBUG", "0") == "1"
-    app.run(host="0.0.0.0", port=port, debug=debug)
